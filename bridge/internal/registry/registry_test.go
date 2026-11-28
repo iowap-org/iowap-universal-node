@@ -380,3 +380,45 @@ func TestInstantiateSpecErrors(t *testing.T) {
 		t.Errorf("unknown spec key = unexpected error: %v", err)
 	}
 }
+
+// T-054 (LEAN): the spec carries an optional `interpreter` head
+// override — the spawn uses it, not the templated head, and the
+// pre-exec check resolves it (interpreter-Feld > PATH).
+func TestInstantiateSpecCarriesInterpreter(t *testing.T) {
+	spec := map[string]any{
+		"type":        "process",
+		"command":     []any{"python", "--version", "spawned-by-interpreter-field"},
+		"interpreter": filepath.Join(os.TempDir(), "definitely-missing-iowap-interp"),
+	}
+	p, err := Instantiate("interp.cap", spec)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	// A missing interpreter value is caught by the pre-exec check with
+	// the field's value named (fail-fast, terminal, no retries).
+	_, _, execErr := p.Exec(context.Background(), "t1", json.RawMessage("{}"), 10*time.Second, t.TempDir())
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter {
+		t.Fatalf("execErr = %v, want missing_interpreter (spec interpreter field must ride through)", execErr)
+	}
+	if !strings.Contains(execErr.Message, "definitely-missing-iowap-interp") {
+		t.Errorf("message %q lacks the interpreter value", execErr.Message)
+	}
+
+	// A resolvable interpreter field spawns: stdout proves the override.
+	spec2 := map[string]any{
+		"type":        "process",
+		"command":     []any{"python", "--version", "spawned-by-interpreter-field"},
+		"interpreter": "/bin/echo",
+	}
+	p2, err := Instantiate("interp.cap", spec2)
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	result, _, err2 := p2.Exec(context.Background(), "t1", json.RawMessage("{}"), 10*time.Second, t.TempDir())
+	if err2 != nil {
+		t.Fatalf("Exec: %v", err2)
+	}
+	if !strings.Contains(result["stdout"].(string), "spawned-by-interpreter-field") {
+		t.Errorf("stdout = %v, want the interpreter-field spawn", result["stdout"])
+	}
+}

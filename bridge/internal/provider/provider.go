@@ -25,6 +25,12 @@ const (
 	CodeInvalidParams    = "invalid_params"    // terminal
 	CodeProviderUnavail  = "provider.unavailable"
 	CodeTimeout          = "timeout"
+	// CodeMissingInterpreter is a terminal exec error for a command head
+	// that does not resolve on this host (board T-054 LEAN): the pre-exec
+	// interpreter check refuses the start, the envelope carries the
+	// qualified hint (store manager / winget / interpreter field) plus the
+	// attempted interpreter/command, and nothing retries a missing thing.
+	CodeMissingInterpreter = "missing_interpreter"
 )
 
 // CapNamePattern is the manifest capability name pattern (SPEC §3,

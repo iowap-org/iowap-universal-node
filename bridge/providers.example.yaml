@@ -72,9 +72,43 @@ providers:
   # disables the pipe). Files matching artifacts_glob (workspace-relative)
   # become artifacts.
   #
+  # Pre-exec interpreter check (bridge ≥ 0.3.10, board T-054): BEFORE any
+  # start attempt the command head must resolve on this host — the
+  # `interpreter:` field when set (it REPLACES command[0]), else through
+  # PATH (on Windows that includes the Store python manager's registered
+  # interpreters). A failing check NEVER starts the process and never
+  # retries: the exec task answers with a terminal envelope carrying the
+  # qualified hint, the real cause text and
+  #   attempted interpreter/command: <argv>
+  #
+  # Head-class hint map (every head lands in exactly one class — generic,
+  # no script-type whitelist):
+  #
+  #   head (name)              | hint in the missing_interpreter envelope
+  #   -------------------------+------------------------------------------
+  #   python / python3 / py    | install via Windows Store python manager
+  #                            | (Settings → Apps → python) oder eine
+  #                            | python-Location in PATH (python -m pip);
+  #                            | alternativ interpreter: im providers-Entry
+  #   node / node.exe (js)     | `winget install NodeJS` oder interpreter:
+  #                            | im providers-Entry setzen
+  #   anything else            | command '<head>' not resolvable —
+  #                            | PATH/interpreter-Feld prüfen
+  #   relative script head     | script not found at <abs path> — re-upload
+  #   missing in workspace     | via dashboard (capability edit → script
+  #                            | upload) oder exe-workspace prüfen
+  #
+  # A Windows Store alias stub (resolves in PATH, starts, exits 9009
+  # printing "Python was not found …") is recognized and answers
+  # `missing_interpreter` with the alias hint: real install via
+  # store-manager — the store stubs are disabled in Settings → apps → app
+  # execution aliases.
+  #
   # - name: script.cleanup
   #   type: process
   #   command: ["python", "C:/scripts/cleanup.py", "--target", "{{target}}"]
+  #   interpreter: "C:/py/python.exe"   # optional head override — replaces
+  #                                     # command[0] when python is not on PATH
   #   stdin_json: true
   #   artifacts_glob: "out/*.png"
   #   summary: "Run the cleanup script"

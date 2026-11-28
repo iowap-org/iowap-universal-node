@@ -221,6 +221,19 @@ capability) and `cost` (scheduling point cost per task) — both integers,
 missing/0/negative/non-numeric values default to 1 (board T-030: the Node
 dashboard writes these fields into the workspace providers.yaml).
 
+**Process heads — pre-exec interpreter check (board T-054, daemon ≥
+0.3.10).** Before every process start the command head must resolve on
+the host: the optional `interpreter` entry field when set (a name or an
+absolute path — it REPLACES `command[0]`), otherwise through PATH. A
+failing check never starts the process and never retries; the exec task
+answers `missing_interpreter` (or `capability.failed` for a missing
+relative script file) with a qualified hint per head class —
+python → Windows Store python manager, node → `winget install NodeJS`,
+anything else → PATH/interpreter-field, missing workspace script →
+re-upload via the dashboard — plus the attempted interpreter/command.
+There is NO runtime download and no sidecar; the hint table lives in
+`providers.example.yaml`.
+
 ### `type: comfyui`
 
 The built-in ComfyUI integration as a configurable case — same behavior
@@ -345,11 +358,12 @@ the SAME snake_case fields as `providers.yaml`:
 | `command`    | process    | argv template list, `{{param}}`/`{{task_id}}` substituted               |
 | `stdin_json` | process    | pipe params to stdin as JSON (default true)                             |
 | `artifacts_glob` | process | workspace-relative glob → artifact paths                             |
+| `interpreter` | process   | optional head override (name/absolute path); REPLACES `command[0]` (T-054) |
 | `exec`       | http       | `{method, url_template, headers, body_template, result_path, artifact_paths}` |
 | `health_url` | http       | (unused at exec time)                                                   |
 | `url`        | comfyui    | ComfyUI base URL                                                        |
 | `start_cmd`  | comfyui    | start-on-demand command                                                 |
-| `workspace`  | all        | workspace-relative subdirectory for artifacts (default: workspace root) |
+| `workspace`  | all        | workspace-relative subdirectory this exec RUNS in (exec cwd = workspace root + workspace, self-creating; default: workspace root; script caps carry `bridge` so uploaded `scripts/…` paths resolve, T-054/5) |
 | `summary`, `long_run`, `input_schema`, `max_parallel`, `cost` | all | manifest metadata; irrelevant at exec time, ignored |
 
 Semantics:

@@ -116,13 +116,207 @@ func TestExecNonZeroExit(t *testing.T) {
 	}
 }
 
-// A command that cannot be started is provider.unavailable (retryable).
-func TestExecStartFailure(t *testing.T) {
+// An unresolvable command head never reaches the start: the pre-exec
+// interpreter check fails first and the envelope is terminal
+// missing_interpreter with the qualified hint + the attempted command
+// (board T-054 fail-fast — no process start, no retries).
+func TestExecMissingInterpreterPreExecFailFast(t *testing.T) {
 	needShell(t)
-	p := New(testConfig([]string{"/nonexistent/binary-xyz"}))
+	p := New(testConfig([]string{"definitely-missing-iowap-xyz", "--version"}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr == nil {
+		t.Fatal("Exec returned nil error, want missing_interpreter")
+	}
+	if execErr.Code != provider.CodeMissingInterpreter || execErr.Retryable {
+		t.Fatalf("execErr = %v, want terminal missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "PATH/interpreter-Feld prüfen") {
+		t.Errorf("message %q lacks the generic head hint", execErr.Message)
+	}
+	if !strings.Contains(execErr.Message, "attempted interpreter/command: definitely-missing-iowap-xyz --version") {
+		t.Errorf("message %q lacks the attempted interpreter/command", execErr.Message)
+	}
+	// The pre-exec envelope is not the old start-failure wrapper: a
+	// "starting …"-shaped message would mean a start WAS attempted.
+	if strings.Contains(execErr.Message, "starting ") {
+		t.Errorf("message %q looks like a start attempt — the check must fail BEFORE any start", execErr.Message)
+	}
+}
+
+// The python head class carries the Windows Store python-manager hint.
+func TestExecMissingInterpreterPythonStoreHint(t *testing.T) {
+	needShell(t)
+	t.Setenv("PATH", t.TempDir()) // python resolvable nowhere
+	p := New(testConfig([]string{"python3", "-c", "print('x')"}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter {
+		t.Fatalf("execErr = %v, want missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "Windows Store python manager") ||
+		!strings.Contains(execErr.Message, "interpreter: im providers-Entry") {
+		t.Errorf("message %q lacks the store-manager/interpreter-field hint", execErr.Message)
+	}
+}
+
+// js-side head class: node carries the winget hint (generic head map,
+// no script-type whitelist).
+func TestExecMissingInterpreterNodeHint(t *testing.T) {
+	needShell(t)
+	t.Setenv("PATH", t.TempDir())
+	p := New(testConfig([]string{"node.exe", "server.js"}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter {
+		t.Fatalf("execErr = %v, want missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "winget install NodeJS") {
+		t.Errorf("message %q lacks the winget hint", execErr.Message)
+	}
+}
+
+// Store-alias stub (board T-054): the stub head resolves in PATH,
+// starts and dies printing "Python was not found …" — qualified alias
+// hint, terminal, no retries. The TEXT signal alone triggers it (on
+// POSIX the exit code wraps to 113, proving the two signals are
+// independent).
+func TestExecStoreAliasStubTextHint(t *testing.T) {
+	needShell(t)
+	ws := t.TempDir()
+	stub := `echo "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > App execution aliases." >&2; exit 2`
+	p := New(testConfig([]string{"sh", "-c", stub}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, ws)
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter || execErr.Retryable {
+		t.Fatalf("execErr = %v, want terminal missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "Windows Store alias detected") ||
+		!strings.Contains(execErr.Message, "app execution aliases") {
+		t.Errorf("message %q lacks the alias hint", execErr.Message)
+	}
+	if !strings.Contains(execErr.Message, "attempted interpreter/command: sh -c") {
+		t.Errorf("message %q lacks the attempted interpreter/command", execErr.Message)
+	}
+}
+
+// Unit test of the stub detector: either signal alone fires (9009 is
+// the Windows exit code, the text is the stub echo).
+func TestStoreAliasStubDetector(t *testing.T) {
+	if !storeAliasStub(9009, "") {
+		t.Error("exit 9009 alone must detect the store alias stub")
+	}
+	if !storeAliasStub(2, "Python was not found; run without arguments to install from the Microsoft Store.") {
+		t.Error("the store text alone must detect the stub")
+	}
+	if !storeAliasStub(2, "python was not found") {
+		t.Error("detection is case-insensitive")
+	}
+	if storeAliasStub(0, "") || storeAliasStub(1, "normal stderr") {
+		t.Error("a normal run must not misfire the stub detector")
+	}
+}
+
+// A relative script head missing in the workspace is the file-fail
+// class: terminal, re-upload hint with the absolute path, attempted
+// command — and definitively NO process start (board T-054).
+func TestExecScriptFileMissingHint(t *testing.T) {
+	needShell(t)
+	ws := t.TempDir()
+	p := New(testConfig([]string{"scripts/tool.py", "--run"}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, ws)
+	if execErr == nil {
+		t.Fatal("Exec returned nil error, want the file-fail hint")
+	}
+	if execErr.Code != provider.CodeCapabilityFailed || execErr.Retryable {
+		t.Fatalf("execErr = %v, want terminal capability.failed", execErr)
+	}
+	if !strings.Contains(execErr.Message, "script not found at "+filepath.ToSlash(filepath.Join(ws, "scripts", "tool.py"))) {
+		t.Errorf("message %q lacks the absolute script path", execErr.Message)
+	}
+	if !strings.Contains(execErr.Message, "re-upload via dashboard (capability edit → script upload)") {
+		t.Errorf("message %q lacks the re-upload hint", execErr.Message)
+	}
+	if !strings.Contains(execErr.Message, "attempted interpreter/command: scripts/tool.py --run") {
+		t.Errorf("message %q lacks the attempted command", execErr.Message)
+	}
+}
+
+// An ABSOLUTE head that misses on the host is the interpreter/command
+// class (not the script-re-upload class): missing_interpreter with the
+// generic hint, Windows drive paths included (the exe runs on Windows).
+func TestExecAbsoluteHeadMissingIsInterpreterClass(t *testing.T) {
+	needShell(t)
+	p := New(testConfig([]string{"C:\\iowap\\bin\\iowap-cmd.exe", "--run"}))
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter {
+		t.Fatalf("execErr = %v, want missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "PATH/interpreter-Feld prüfen") {
+		t.Errorf("message %q lacks the generic hint", execErr.Message)
+	}
+	if strings.Contains(execErr.Message, "re-upload via dashboard") {
+		t.Errorf("an absolute binary head must not get the script re-upload hint")
+	}
+}
+
+// The `interpreter:` field wins resolution over the raw command head:
+// the spawn uses the field, not the templated head.
+func TestExecInterpreterFieldOverridesHead(t *testing.T) {
+	needShell(t)
+	cfg := testConfig([]string{"python", "--version", "from-interpreter-field"})
+	cfg.Interpreter = "/bin/echo"
+	p := New(cfg)
+	result, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr != nil {
+		t.Fatalf("Exec: %v", execErr)
+	}
+	if result["exit_code"] != 0 || !strings.Contains(result["stdout"].(string), "from-interpreter-field") {
+		t.Errorf("result = %v, want echo-fed stdout (interpreter field must spawn, not python)", result)
+	}
+}
+
+// A missing interpreter-field value fails the check with the field's
+// own name in the qualified hint.
+func TestExecInterpreterFieldMissing(t *testing.T) {
+	needShell(t)
+	cfg := testConfig([]string{"python", "tool.py"})
+	cfg.Interpreter = "iowap-missing-interp"
+	p := New(cfg)
+	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr == nil || execErr.Code != provider.CodeMissingInterpreter {
+		t.Fatalf("execErr = %v, want missing_interpreter", execErr)
+	}
+	if !strings.Contains(execErr.Message, "iowap-missing-interp") {
+		t.Errorf("message %q lacks the interpreter value", execErr.Message)
+	}
+}
+
+// A start failure that is NOT a missing file (directory-as-head →
+// permission/exec error) keeps the honest retryable
+// provider.unavailable — T-054 is fail-fast for MISSING things only.
+func TestExecStartFailureNonMissingKeepsRetryable(t *testing.T) {
+	needShell(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "iowap-dir-head"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New(testConfig([]string{filepath.Join(dir, "iowap-dir-head")}))
 	_, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
 	if execErr == nil || execErr.Code != provider.CodeProviderUnavail || !execErr.Retryable {
-		t.Errorf("execErr = %v, want retryable provider.unavailable", execErr)
+		t.Errorf("execErr = %v, want retryable provider.unavailable (non-missing start failure keeps today's class)", execErr)
+	}
+}
+
+// Native resolution is untouched: a PATH-resolved head (the .ps1 case —
+// powershell is host-bound) runs through the same unmodified flow.
+func TestExecPs1NativeResolutionUnaffected(t *testing.T) {
+	needShell(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "iowap-ps"), []byte("#!/bin/sh\necho ps1-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	p := New(testConfig([]string{"iowap-ps", "-File", "script.ps1"}))
+	result, _, execErr := p.Exec(context.Background(), "t", json.RawMessage(`{}`), time.Minute, t.TempDir())
+	if execErr != nil || result["exit_code"] != 0 || !strings.Contains(result["stdout"].(string), "ps1-ok") {
+		t.Errorf("result = %v, err = %v, want the native head to run untouched", result, execErr)
 	}
 }
 
@@ -208,6 +402,32 @@ func TestHealthResolvable(t *testing.T) {
 	cap := missing.Capability()
 	if cap.Health != provider.HealthDown || cap.Name != "script.cleanup" {
 		t.Errorf("capability = %+v", cap)
+	}
+}
+
+// T-054: the probe logs the QUALIFIED cause — same resolution core as
+// the pre-exec check, advisory semantics unchanged.
+func TestProbeReturnsQualifiedCause(t *testing.T) {
+	needShell(t)
+	p := New(testConfig([]string{"sh", "-c", "true"}))
+	if got := p.ProbeReason(); got != "" {
+		t.Errorf("ProbeReason (resolvable) = %q, want empty", got)
+	}
+
+	missing := New(testConfig([]string{"definitely-missing-iowap-xyz"}))
+	if got := missing.ProbeOnce(context.Background()); got != provider.HealthDown {
+		t.Errorf("ProbeOnce = %q, want down", got)
+	}
+	if got := missing.ProbeReason(); got == "" || !strings.Contains(got, "PATH/interpreter-Feld prüfen") {
+		t.Errorf("ProbeReason (missing) = %q, want the qualified generic cause", got)
+	}
+
+	// The python class shows the store-manager hint in the probe cause.
+	t.Setenv("PATH", t.TempDir())
+	py := New(testConfig([]string{"python", "-V"}))
+	_ = py.ProbeOnce(context.Background())
+	if got := py.ProbeReason(); !strings.Contains(got, "Windows Store python manager") {
+		t.Errorf("ProbeReason (python) = %q, want the store-manager hint", got)
 	}
 }
 

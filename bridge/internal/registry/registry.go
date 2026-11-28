@@ -63,6 +63,11 @@ type entry struct {
 	Command       []string `yaml:"command"`
 	StdinJSON     *bool    `yaml:"stdin_json"`
 	ArtifactsGlob string   `yaml:"artifacts_glob"`
+	// Interpreter overrides the resolved command head (board T-054
+	// LEAN): a bare name or absolute path that REPLACES command[0] for
+	// the pre-exec interpreter check and the spawn. Optional; meaningful
+	// for process entries only (http/comfyui ignore it).
+	Interpreter string `yaml:"interpreter"`
 }
 
 type execConf struct {
@@ -152,6 +157,7 @@ func instantiate(name string, e entry) (provider.Provider, error) {
 			Command:       e.Command,
 			StdinJSON:     e.StdinJSON,
 			ArtifactsGlob: e.ArtifactsGlob,
+			Interpreter:   e.Interpreter,
 		})
 	default:
 		return nil, fmt.Errorf("unknown provider type %q (want comfyui, http or process)", e.Type)

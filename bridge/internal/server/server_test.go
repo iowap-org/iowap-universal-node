@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -410,13 +411,13 @@ func TestExecSpecIgnoresRegistry(t *testing.T) {
 	}
 }
 
-// (T-048) An unresolvable process spec is NOT gated away (the manifest
-// is a declaration) — so the honest failure happens at RUN TIME: the
-// daemon answers 200 with the SPEC §5 error envelope (status failed,
-// provider.unavailable, the real cause text) instead of a silent
-// success. The node's publish decision never saw a health gate, and
-// the task carries the error.
-func TestExecSpecUnresolvableCommandHonestError(t *testing.T) {
+// (T-048 + T-054) An unresolvable process spec is NOT gated away (the
+// manifest is a declaration) — the honest failure carries the task
+// envelope. Since T-054 the failure is the PRE-EXEC interpreter check:
+// nothing is started, the envelope is terminal `missing_interpreter`
+// with the qualified hint and the attempted command — no retries on a
+// missing thing.
+func TestExecSpecUnresolvableCommandMissingInterpreter(t *testing.T) {
 	s := newTestServer(t, newComfyStub())
 	body := `{"task_id":"t-honest","params":{},"timeout_s":10,
 	          "spec":{"type":"process","command":["/definitely/missing/iowap-no-such-binary","run"],"stdin_json":false}}`
@@ -441,14 +442,103 @@ func TestExecSpecUnresolvableCommandHonestError(t *testing.T) {
 	if resp.Status != "failed" {
 		t.Errorf("status = %q (body: %s), want failed — an unresolvable command must report an honest exec error, not complete", resp.Status, rec.Body.String())
 	}
-	if resp.Error.Code != "provider.unavailable" {
-		t.Errorf("error.code = %q, want provider.unavailable", resp.Error.Code)
+	if resp.Error.Code != provider.CodeMissingInterpreter {
+		t.Errorf("error.code = %q, want missing_interpreter (T-054 pre-exec check)", resp.Error.Code)
+	}
+	if resp.Error.Retryable {
+		t.Errorf("error.retryable = true, want false (missing things never retry)")
 	}
 	if !strings.Contains(resp.Error.Message, "/definitely/missing/iowap-no-such-binary") {
-		t.Errorf("error.message = %q, want the honest cause text (starting <name>: ...)", resp.Error.Message)
+		t.Errorf("error.message = %q, want the honest cause naming the head", resp.Error.Message)
 	}
-	if !resp.Error.Retryable {
-		t.Errorf("error.retryable = false, want true (start failure is provider-level, not capability.failed)")
+	if !strings.Contains(resp.Error.Message, "attempted interpreter/command") {
+		t.Errorf("error.message = %q, want the attempted interpreter/command", resp.Error.Message)
+	}
+}
+
+// (T-054) A spec head pointing at a relative workspace script that is
+// not there is the FILE class: terminal capability.failed with the
+// re-upload hint, the absolute path and the attempted command.
+func TestExecSpecMissingScriptHeadReuploadHint(t *testing.T) {
+	s := newTestServer(t, newComfyStub())
+	body := `{"task_id":"t-file","params":{},"timeout_s":10,
+	          "spec":{"type":"process","command":["scripts/no-such-tool.py","--run"],"stdin_json":false}}`
+	rec := doReq(t, s, "POST", "/v1/exec/never.resolvable", testToken, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spec exec = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Status string `json:"status"`
+		Error  struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response not JSON: %v", err)
+	}
+	if resp.Status != "failed" || resp.Error.Code != provider.CodeCapabilityFailed {
+		t.Fatalf("status/code = %q/%q, want failed/capability.failed (body: %s)", resp.Status, resp.Error.Code, rec.Body.String())
+	}
+	if !strings.Contains(resp.Error.Message, "re-upload via dashboard (capability edit → script upload)") {
+		t.Errorf("error.message %q lacks the re-upload hint", resp.Error.Message)
+	}
+	if !strings.Contains(resp.Error.Message, "attempted interpreter/command: scripts/no-such-tool.py --run") {
+		t.Errorf("error.message %q lacks the attempted command", resp.Error.Message)
+	}
+}
+
+// (board T-054, Zusatz 5) A spec `workspace` scopes the exec cwd into
+// the named subdirectory of the workspace root (self-creating) — this
+// is what lets script capabilities (auto workspace: bridge) run beside
+// the uploaded scripts.
+func TestExecSpecWorkspaceSubdirScopesExecCwd(t *testing.T) {
+	s := newTestServer(t, newComfyStub())
+	body := `{"task_id":"t-ws","params":{},"timeout_s":20,
+	          "spec":{"type":"process","command":["sh","-c","pwd"],"stdin_json":false,"workspace":"bridge"}}`
+	rec := doReq(t, s, "POST", "/v1/exec/ws.cap", testToken, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spec exec = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Status string         `json:"status"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response not JSON: %v", err)
+	}
+	if resp.Status != "completed" {
+		t.Fatalf("status = %q (body: %s), want completed", resp.Status, rec.Body.String())
+	}
+	cwd, _ := resp.Result["stdout"].(string)
+	if filepath.Base(strings.TrimSpace(cwd)) != "bridge" {
+		t.Errorf("exec cwd = %q, want the workspace's %q subdirectory", cwd, "bridge")
+	}
+}
+
+// (Zusatz 5) No spec workspace = today's semantics: the exec cwd is the
+// workspace root itself.
+func TestExecSpecWorkspaceAbsentRootDefault(t *testing.T) {
+	ws := t.TempDir()
+	s := New(testToken, ws, newComfyStub())
+	body := `{"task_id":"t-ws0","params":{},"timeout_s":20,
+	          "spec":{"type":"process","command":["sh","-c","pwd"],"stdin_json":false}}`
+	rec := doReq(t, s, "POST", "/v1/exec/ws0.cap", testToken, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spec exec = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Status string         `json:"status"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response not JSON: %v", err)
+	}
+	if resp.Status != "completed" {
+		t.Fatalf("status = %q (body: %s), want completed", resp.Status, rec.Body.String())
+	}
+	if got := strings.TrimSpace(resp.Result["stdout"].(string)); got != ws {
+		t.Errorf("exec cwd = %q, want the workspace root %q unchanged", got, ws)
 	}
 }
 
