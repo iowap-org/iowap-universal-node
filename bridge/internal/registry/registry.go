@@ -60,9 +60,9 @@ type entry struct {
 	Exec      *execConf `yaml:"exec"`
 
 	// type: process
-	Command       []string `yaml:"command"`
-	StdinJSON     *bool    `yaml:"stdin_json"`
-	ArtifactsGlob string   `yaml:"artifacts_glob"`
+	Command       flexCommand `yaml:"command"`
+	StdinJSON     *bool       `yaml:"stdin_json"`
+	ArtifactsGlob string      `yaml:"artifacts_glob"`
 	// Interpreter overrides the resolved command head (board T-054
 	// LEAN): a bare name or absolute path that REPLACES command[0] for
 	// the pre-exec interpreter check and the spawn. Optional; meaningful
@@ -102,6 +102,42 @@ func normalizeInt(f flexInt) int {
 		return 1
 	}
 	return int(f)
+}
+
+// flexCommand decodes the process `command` field tolerantly (board
+// T-055): a YAML/JSON sequence of strings rides as the argv; a STRING
+// scalar is decoded as a ONE-ELEMENT argv when it carries the
+// recognizable stringified-list shape (provider.StringifiedListShape) —
+// the process runner then refuses the exec with the qualified terminal
+// missing_interpreter envelope (edit the capability, no start, no
+// retries) instead of the whole file load / spec decode dying with a
+// cryptic type error (the dockerlog `starting "['python'"` failure). Any
+// other string scalar keeps the strict contract: command must be a list
+// of argv strings (the node-side save validation, T-055, prevents the
+// shapes from ever being stored).
+type flexCommand []string
+
+func (c *flexCommand) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.SequenceNode {
+		var argv []string
+		if err := value.Decode(&argv); err != nil {
+			return err
+		}
+		*c = argv
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode {
+		var s string
+		if err := value.Decode(&s); err != nil {
+			return err
+		}
+		if provider.StringifiedListShape(s) {
+			*c = flexCommand{s}
+			return nil
+		}
+		return fmt.Errorf("command must be a list of argv strings (got the string %q — configure the fields or use a script upload, board T-055)", s)
+	}
+	return fmt.Errorf("command must be a list of argv strings")
 }
 
 // instantiate builds the provider for ONE resolved capability name.

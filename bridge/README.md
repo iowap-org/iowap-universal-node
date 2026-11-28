@@ -234,6 +234,24 @@ re-upload via the dashboard — plus the attempted interpreter/command.
 There is NO runtime download and no sidecar; the hint table lives in
 `providers.example.yaml`.
 
+**Stringified-list commands (board T-055, daemon ≥ 0.3.11).** A command
+value that arrives as a STRINGIFIED LIST (a Python repr / JSON of a list
+a transport collapsed to one string — the
+`starting "['python'": exec: executable not found` failure) never
+reaches the interpreter check: the runner refuses it first with the
+terminal `missing_interpreter` envelope
+`command stored as a stringified list — edit the capability (fields or
+script upload)` — no start, no retries. The registry decodes
+`command:` tolerantly for exactly that shape (a list rides as argv; a
+stringified scalar builds a provider that can only answer the
+envelope), so one mangled entry no longer bricks the whole
+providers.yaml parse or the spec decode with a type error. A plain
+(non-list-shaped) string scalar keeps the strict contract:
+`command` must be a list of argv strings. The node-side save
+validation (iowap-node ≥ 2.3.73) rejects the shape at save, and the
+dashboard's interpreter dropdown (T-056) fills the launcher segment
+per script extension so the shapes never arise from the form.
+
 ### `type: comfyui`
 
 The built-in ComfyUI integration as a configurable case — same behavior

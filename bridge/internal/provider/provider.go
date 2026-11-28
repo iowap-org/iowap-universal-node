@@ -33,6 +33,74 @@ const (
 	CodeMissingInterpreter = "missing_interpreter"
 )
 
+// --- Stringified-list command shapes (board T-055) --------------------------
+//
+// The field failure (dockerlog.txt): a command value arrives as ONE string
+// carrying a list literal (Python repr / JSON of a list) — `['python',
+// 'scripts\\systeminfo.1.1.py']` — the transport that should have kept
+// argv FIELDS collapsed it to text, and a comma re-split turned the head
+// into `['python'` (exec: executable not found, 3 honest retries, dead end).
+// The daemon refuses such a command BEFORE any start: terminal
+// missing_interpreter envelope, edit-the-capability hint, no retries.
+
+var (
+	// reBracketHead: the VALUE ITSELF opens a list literal — an optional
+	// leading quote (the double-stringified form) then `[` with a quote
+	// right behind (raw `['`/`["` or escaped `[\"`). Anchored so a
+	// program head with a later bracket payload (`jq ["a", "b"]`) keeps
+	// executing; the comma-split transport form anchors the residue to
+	// element 0, which is where the head survives.
+	reBracketHead = regexp.MustCompile(`^\s*(?:\\*["'])?\s*\\*\[\s*(?:\\*["'])`)
+	// reListSep: a quote-comma-quote pair — two quoted elements joined by
+	// a list separator (`", "`, `', '`, `\", \": the repr/JSON of ≥2
+	// elements without brackets).
+	reListSep = regexp.MustCompile(`["']\s*,\s*(?:\\?["'])`)
+	// reJSONArg: a quote immediately followed by `:` — a JSON
+	// object/array-KEY signature (`{"a": "b"}'). A list literal never
+	// carries a quote-colon, so an argument with this shape is payload
+	// quoting, NOT a collapsed list, and stays executable.
+	reJSONArg = regexp.MustCompile(`["']\s*:`)
+	// reQuoteStart: the value opens with a quote (the bare
+	// quote-comma-quote list literals start quoted).
+	reQuoteStart = regexp.MustCompile(`^\s*(?:\\*["'])`)
+)
+
+// StringifiedListShape reports whether ONE command value carries the
+// recognizable shape of a stringified list (board T-055): a bracketed
+// quoted list opening the value (the repr/JSON/dockerlog forms, plus the
+// comma-split head residue), or a quoted value containing a
+// quote-comma-quoted-elements list. Quoted payload in a clean command
+// (`echo "a, b"`, `--json '{"a": "b"}'`, `jq ["a", "b"]`) does not match —
+// quoting stays legitimate.
+func StringifiedListShape(text string) bool {
+	if reBracketHead.MatchString(text) {
+		return true
+	}
+	if reJSONArg.MatchString(text) || !reQuoteStart.MatchString(text) {
+		return false // JSON payload or a program-first command line
+	}
+	return reListSep.MatchString(text)
+}
+
+// StringifiedList applies the shape detection to a whole argv: any element
+// opening a bracketed-quoted list head qualifies (the comma-split form
+// leaves `['python',` in its first element); for a single-element command
+// the full shape check runs (an unbracketed repr list rides as one value).
+func StringifiedList(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	if len(argv) == 1 {
+		return StringifiedListShape(argv[0])
+	}
+	for _, el := range argv {
+		if reBracketHead.MatchString(el) {
+			return true
+		}
+	}
+	return false
+}
+
 // CapNamePattern is the manifest capability name pattern (SPEC §3,
 // names arrive WITHOUT the node-side "host." prefix).
 var CapNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{1,63}$`)

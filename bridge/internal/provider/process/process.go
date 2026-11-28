@@ -224,6 +224,13 @@ func (p *Provider) ProbeReason() string {
 	if len(p.cfg.Command) == 0 && p.cfg.Interpreter == "" {
 		return "command is empty"
 	}
+	// T-055: a stringified-list command qualifies with its own cause —
+	// the head class is not "unimplemented interpreter", it is a broken
+	// transport shape the operator must edit (fields or script upload).
+	if provider.StringifiedList(p.cfg.Command) {
+		return fmt.Sprintf("command stored as a stringified list — edit the capability (fields or script upload); attempted command: %s",
+			strings.Join(p.cfg.Command, " "))
+	}
 	res := p.resolveHead(p.effectiveHead(), ".")
 	if res.class == resolved {
 		return ""
@@ -359,6 +366,19 @@ func (p *Provider) Exec(ctx context.Context, taskID string, params json.RawMessa
 			return nil, nil, provider.Terminal(provider.CodeInvalidParams, fmt.Sprintf("command[%d]: %v", i, err))
 		}
 		argv = append(argv, expanded)
+	}
+
+	// Stringified-list guard (board T-055): a command value that arrived
+	// as ONE string carrying a list literal (Python repr / JSON of a
+	// list — the dockerlog `starting "['python'"` shape) is refused
+	// BEFORE the interpreter check and any start: terminal
+	// missing_interpreter envelope with the edit-the-capability hint,
+	// never a start, never a retry — the shape cannot heal by running
+	// and the node-side save validation (T-055) keeps the store clean.
+	if provider.StringifiedList(argv) {
+		return nil, nil, provider.Terminal(provider.CodeMissingInterpreter,
+			fmt.Sprintf("command stored as a stringified list — edit the capability (fields or script upload); no interpreter/command was started; attempted interpreter/command: %s",
+				strings.Join(argv, " ")))
 	}
 
 	// Interpreter field (board T-054): overrides the resolved head for

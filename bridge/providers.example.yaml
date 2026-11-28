@@ -104,6 +104,18 @@ providers:
   # store-manager — the store stubs are disabled in Settings → apps → app
   # execution aliases.
   #
+  # Stringified-list command shapes (bridge ≥ 0.3.11, board T-055): a
+  # command value whose text carries a list literal (a Python repr or
+  # JSON of a list a transport collapsed to ONE string — e.g.
+  #   command: "['python', 'scripts\\tool.py']"   # DO NOT
+  # ) is refused BEFORE any start attempt: terminal
+  # `missing_interpreter` envelope
+  #   command stored as a stringified list — edit the capability
+  #   (fields or script upload)
+  # — no start, no retries. command must be a LIST of argv strings (the
+  # dashboard writes one); quoting inside arguments stays legitimate
+  # (`echo "a, b"`, `--json '{"a": "b"}'`).
+  #
   # - name: script.cleanup
   #   type: process
   #   command: ["python", "C:/scripts/cleanup.py", "--target", "{{target}}"]
