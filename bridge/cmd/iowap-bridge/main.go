@@ -29,12 +29,12 @@ import (
 	"github.com/iowap-org/iowap-bridge-daemon/internal/daemonfile"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/dockerx"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/logging"
-	"github.com/iowap-org/iowap-bridge-daemon/internal/openbrowser"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/provider"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/provision"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/server"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/tokenres"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/tray"
+	"github.com/iowap-org/iowap-bridge-daemon/internal/uiwait"
 	"github.com/iowap-org/iowap-bridge-daemon/internal/watch"
 )
 
@@ -133,14 +133,21 @@ func main() {
 		log.Printf("iowap-bridge: bridge endpoint published to %s — the node adopts it on its next poll", channelPath)
 	}
 
-	// ── Hand-off to the node-side onboarding UI (v0.2.0, board T-017/T-018):
-	// the natural end of every successful bootstrap — created, restarted or
-	// already running — is opening the registration page (which doubles as
-	// the bearer/snippet display) in the default browser. Best-effort: when
-	// no browser can be launched, the URL is the last console line.
+	// ── Hand-off to the node-side onboarding UI (v0.2.0, board T-017/T-018;
+	// T-059 readiness wait): the natural end of every successful bootstrap
+	// — created, restarted or already running — is opening the registration
+	// page (which doubles as the bearer/snippet display) in the default
+	// browser, but only when the container is REALLY serving it: one short
+	// delay, then GET probes (~1.5 s apart, up to 5); a failed check waits
+	// and re-probes, and after 5 failed checks the wait gives up with the
+	// copyable URL instead of a dying browser tab. Best-effort: the give-up
+	// message is the last console word about it, the tray still points at
+	// the same page.
 	const onboardingURL = "http://127.0.0.1:7783"
-	if err := openbrowser.Open(onboardingURL); err != nil {
-		log.Printf("iowap-bridge: open %s in your browser to register the node (bearer and config snippets are shown there as well)", onboardingURL)
+	if err := uiwait.OpenWhenReady(ctx, onboardingURL); err != nil {
+		log.Printf("iowap-bridge: %v (bearer and config snippets are shown there as well)", err)
+	} else {
+		log.Printf("iowap-bridge: onboarding UI ready — opening %s in the browser", onboardingURL)
 	}
 
 	// ── Provider registry (T-019/T-022): the effective registry is the
