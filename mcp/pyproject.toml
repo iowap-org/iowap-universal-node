@@ -1,6 +1,6 @@
 [project]
 name = "iowap-node-mcp"
-version = "0.1.3"
+version = "0.1.4"
 description = "IOWAP container MCP HTTP surface — Streamable HTTP /mcp + multi-bearer auth + token-bound scoping over the iowap-client-mcp toolset + T-042 capability-manage tools"
 readme = "README.md"
 license = "MIT"
@@ -34,3 +34,6 @@ packages = ["iowap_node_mcp"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[project.entry-points."iowap.node_ui"]
+default = "iowap_node_mcp.onboarding"

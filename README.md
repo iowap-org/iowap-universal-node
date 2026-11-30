@@ -15,11 +15,20 @@ repo). The version lives in `mcp/pyproject.toml`; only the release step was
 dropped (owner call 2026-11-25). Local-agent packages keep the PyPI path
 (`iowap-client-mcp` etc.).
 
+**Dashboard UI (T-058):** the node onboarding/dashboard (port 7783) lives
+in `mcp/iowap_node_mcp/onboarding.py` — moved here from
+iowap-org/iowap-node, where it served since T-017/T-021. The plain
+`iowap-node` wheel (≥ 2.3.75) ships headless; the node daemons resolve the
+UI through the `iowap.node_ui` entry point this package registers. The UI
+tests moved to `mcp/tests/` and need the framework wheel at runtime
+(`pip install iowap-node` ≥ 2.3.75 — while only 2.3.74 is on PyPI, CI
+reports a loud skip for them instead of a silent pass).
+
 ## Layout
 
 | Path    | What lives here |
 |---------|-----------------|
-| `mcp/` | The PyPI package **iowap-node-mcp** — Streamable HTTP `/mcp` + Bearer auth over the iowap-client-mcp toolset (see [mcp/README.md](mcp/README.md)). Not published: baked into the node image via the iowap-docker gitlink. |
+| `mcp/` | The PyPI package **iowap-node-mcp** — Streamable HTTP `/mcp` + Bearer auth over the iowap-client-mcp toolset (see [mcp/README.md](mcp/README.md)), plus the **node dashboard / onboarding UI** (T-058, `iowap_node_mcp/onboarding.py` — reaches the node daemons via the `iowap.node_ui` entry point). Not published: baked into the node image via the iowap-docker gitlink. |
 | `bridge/` | The Go **bridge daemon** — git subtree of iowap-org/iowap-bridge-daemon (full history preserved, T-039). exe releases via `bridge-v*` tags. |
 
 The universal-node compose profile (which runs the

@@ -37,6 +37,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+          # T-058: the moved UI tests need the framework wheel at runtime.
+          # Best-effort with a loud warning: while only framework releases
+          # < 2.3.75 are on PyPI the UI suite reports skips (conftest guard);
+          # once 2.3.75+ is published the tests run for real.
+          python -m pip install "iowap-node>=2.3.75" || echo "::warning::iowap-node >= 2.3.75 not on PyPI yet — UI tests skip (T-058)"
 
       - name: Run tests
         working-directory: mcp
