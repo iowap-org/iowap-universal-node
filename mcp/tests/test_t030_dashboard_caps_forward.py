@@ -348,7 +348,10 @@ def test_forward_section_error_note():
     assert "/forward/save" not in html
 
 
-def test_forward_section_table_and_editor():
+def test_forward_section_table_and_editor(monkeypatch):
+    # T-058: fetch needs a meta (node_id) — stub it instead of relying on
+    # ~/.relay litter from other tests (CI runners have a clean HOME).
+    monkeypatch.setattr(node_utils, "load_meta", lambda: {"node_id": "N1"})
     panel = capability_store.fetch_forward_panel(_fake_client())
     html = onboarding._forward_section(panel)
     assert "Wartungsslot" in html
@@ -358,7 +361,8 @@ def test_forward_section_table_and_editor():
     assert "value='plan'" in html
 
 
-def test_forward_section_no_slots_note():
+def test_forward_section_no_slots_note(monkeypatch):
+    monkeypatch.setattr(node_utils, "load_meta", lambda: {"node_id": "N1"})
     client = FakeForwardClient({
         "/relay/v2/forward-mappings/slots": _Resp(200, {"slots": []}),
         "/relay/v2/forward-mappings": _Resp(200, {"mappings": []}),
