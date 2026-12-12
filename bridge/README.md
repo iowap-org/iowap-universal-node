@@ -221,6 +221,16 @@ capability) and `cost` (scheduling point cost per task) — both integers,
 missing/0/negative/non-numeric values default to 1 (board T-030: the Node
 dashboard writes these fields into the workspace providers.yaml).
 
+The schema is strict (board T-274, strict decoder ported from upstream
+1892b31): unknown or misspelled keys — e.g. `max_paralel` instead of
+`max_parallel` — are a loud load error and the daemon refuses to start
+with the offending key named (they used to be silently dropped, hiding
+scheduling drift behind the default of 1). The `version` field the Node
+dashboard writes into entries (T-036) is parsed but not consumed by this
+build; `interpreter` (T-054) stays the honored process head override
+here, unlike upstream where it is parsed and inert. See
+`providers.example.yaml` for the supported field set.
+
 **Process heads — pre-exec interpreter check (board T-054, daemon ≥
 0.3.10).** Before every process start the command head must resolve on
 the host: the optional `interpreter` entry field when set (a name or an

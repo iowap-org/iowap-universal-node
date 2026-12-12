@@ -5,7 +5,8 @@
 #
 # A missing or empty file is fine: the daemon then serves an empty manifest
 # (no capabilities). A broken file (bad YAML, unknown type, missing required
-# fields) makes the daemon refuse to start — loud, not silent.
+# fields, unknown or misspelled keys — e.g. `max_paralel` instead of
+# `max_parallel`) makes the daemon refuse to start — loud, not silent.
 #
 # Every entry becomes one manifest capability (SPEC §3). Fields:
 #   name     — capability name, must match ^[a-z][a-z0-9_.-]{1,63}$

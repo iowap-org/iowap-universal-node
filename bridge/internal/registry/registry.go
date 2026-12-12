@@ -1,3 +1,22 @@
+// Upstream pin (T-274/T-279): this file is MIRRORED from
+// github.com/iowap-org/iowap-bridge-daemon (internal/registry/registry.go)
+// but deliberately DIVERGED for the universal-node build — do not
+// byte-copy upstream over it. Divergences (vendored superset):
+//   - flexCommand: the tolerant decode of stringified-list command
+//     scalars (board T-055; upstream keeps the strict list contract);
+//   - the `interpreter` process head override is HONORED here (board
+//     T-054: replaces command[0] for the pre-exec check and the spawn)
+//     — upstream parses it only so node-written configs load, the
+//     exec keeps resolving command[0] on PATH;
+//   - instantiate() is shared with the spec-exec path Instantiate()
+//     (board T-044) — upstream still duplicates the type switch inline;
+//   - the parsed `version` key has no vendored consumer either.
+//
+// Reconciliation point for the upstream strict-schema fix: 1892b31
+// (board T-274, P1-02). Port future upstream registry changes onto
+// these divergences, never around them; the T-279 drift-alarm
+// workflow is the place to police the drift mechanically.
+//
 // Package registry loads the config-driven provider registry (board
 // T-019): providers.yaml in the daemon config dir turns host applications
 // and scripts into capabilities without a daemon rebuild. The built-in
@@ -9,13 +28,22 @@
 //   - missing or empty file → empty registry, NO error (the daemon serves
 //     an empty manifest rather than crashing);
 //   - invalid YAML, unknown types, missing required fields → error (the
-//     daemon refuses to start rather than silently dropping capabilities).
+//     daemon refuses to start rather than silently dropping capabilities);
+//   - unknown or misspelled keys → error (strict schema, board T-274): a
+//     `max_paralel:`-class typo must not silently fall back to the
+//     scheduling default of 1. The `version` key the Node dashboard
+//     writes (capability_store, T-036) is declared below and deliberately
+//     not consumed by this build — the vendored head override is
+//     `interpreter` and that one IS honored (board T-054).
 package registry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -43,6 +71,13 @@ type entry struct {
 	// Optional per-provider workspace: a subdirectory (workspace-relative,
 	// sanitized) this provider's Exec runs in.
 	Workspace string `yaml:"workspace"`
+
+	// Written by the Node dashboard into every entry (capability_store,
+	// T-036: the version bumps on every edit and rides the relay/manifest
+	// layer). NOT consumed by this vendored build — declared so the strict
+	// decoder (board T-274, upstream fix 1892b31) keeps loading
+	// node-written providers files; parsed, then ignored.
+	Version string `yaml:"version"`
 
 	// Scheduling hints (board T-030): max_parallel is the number of
 	// concurrent exec slots the node may use for this capability, cost
@@ -251,9 +286,37 @@ func Load(path string) ([]provider.Provider, error) {
 		}
 		return nil, fmt.Errorf("reading providers file %s: %w", path, err)
 	}
+	// Strict schema (board T-274, P1-02 — upstream fix 1892b31 ported to
+	// the vendored copy): unknown or misspelled keys are loud load errors
+	// instead of silent field drops — a `max_paralel:` typo used to fall
+	// straight to the scheduling default of 1.
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
 	var fc fileConfig
-	if err := yaml.Unmarshal(raw, &fc); err != nil {
+	if err := dec.Decode(&fc); err != nil {
+		// A stream without a document (empty file, comments only) keeps
+		// the "empty → empty registry, NO error" semantic (yaml.Unmarshal
+		// silently no-opped on it; a Decoder surfaces it as io.EOF).
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		var terr *yaml.TypeError
+		if errors.As(err, &terr) {
+			return nil, fmt.Errorf(
+				"parsing providers file %s: %w (strict schema: unknown or misspelled keys are rejected — supported keys see providers.example.yaml; the Node-written version field is parsed but not consumed; interpreter is this vendored build's honored head override)",
+				path, err)
+		}
 		return nil, fmt.Errorf("parsing providers file %s: %w", path, err)
+	}
+	// yaml.Unmarshal rejected multi-document streams ("expected a single
+	// document in the stream"); a Decoder reads only the first one —
+	// restore the loud behavior so a stray `---` doc cannot silently
+	// shadow the config.
+	var probe fileConfig
+	if err := dec.Decode(&probe); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf(
+			"parsing providers file %s: yaml: expected a single document in the stream (strict schema, board T-274)",
+			path)
 	}
 
 	var provs []provider.Provider

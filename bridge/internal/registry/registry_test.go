@@ -66,6 +66,7 @@ func TestLoadInvalid(t *testing.T) {
 		{"empty command", "providers:\n  - name: s.run\n    type: process\n    command: []\n", "command"},
 		{"duplicate name", "providers:\n  - name: x.cap\n    type: process\n    command: [true]\n  - name: x.cap\n    type: http\n    exec:\n      url_template: http://x/\n", "x.cap"},
 		{"unsafe workspace", "providers:\n  - name: x.cap\n    type: process\n    command: [true]\n    workspace: ../escape\n", "workspace"},
+		{"multi document", "providers: []\n---\nproviders: []\n", "single document"},
 	}
 	for _, c := range cases {
 		_, err := Load(write(t, c.content))
@@ -76,6 +77,76 @@ func TestLoadInvalid(t *testing.T) {
 		if !strings.Contains(err.Error(), c.wantInErr) {
 			t.Errorf("%s: error %q does not mention %q", c.name, err, c.wantInErr)
 		}
+	}
+}
+
+// Unknown or misspelled keys are loud load errors (P1-02, board T-274 —
+// upstream fix 1892b31 ported to the vendored copy). A `max_paralel:`
+// typo used to be silently dropped and the capability fell back to the
+// scheduling default of 1 — config drift without a single log line.
+// Every scope (file, entry, exec block) must reject. The strict decoder
+// composes with the vendored flexCommand tolerance (T-055): `command`
+// itself is a declared key, so its scalar/list shapes keep riding.
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	cases := []struct{ name, yaml, wantInErr string }{
+		{"typo max_parallel", "    max_paralel: 3\n", "max_paralel"},
+		{"typo cost", "    cst: 2\n", "cst"},
+		{"plain unknown key", "    color: red\n", "color"},
+		{"unknown exec key", "    exec:\n      url_template: http://x/\n      retry: 3\n", "retry"},
+		{"unknown top-level key", "providers_unknown: []\n", "providers_unknown"},
+	}
+	for _, c := range cases {
+		p := write(t, `
+providers:
+  - name: script.cap
+    type: process
+    command: [sh, -c, "true"]
+`+c.yaml)
+		_, err := Load(p)
+		if err == nil {
+			t.Errorf("%s: Load = nil error, want the key rejected", c.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.wantInErr) || !strings.Contains(err.Error(), "strict schema") {
+			t.Errorf("%s: error %q does not carry key + strict-schema hint", c.name, err.Error())
+		}
+	}
+}
+
+// The Node dashboard carries `version` into every entry and `interpreter`
+// into process entries (capability_store T-036/T-054). Under the strict
+// decoder (board T-274) the file must still load: `version` is parsed and
+// deliberately not consumed by this build, while `interpreter` stays the
+// vendored head override — the exec proves the override is HONORED here
+// (the divergence vs upstream, where it is parsed and inert).
+func TestLoadAcceptsNodeWrittenKeysAndHonorsInterpreter(t *testing.T) {
+	p := write(t, `
+providers:
+  - name: script.cap
+    type: process
+    version: 1.2.3
+    command: [python, --version, loaded-registry-interpreter]
+    interpreter: /bin/echo
+    max_parallel: 3
+    cost: 2
+`)
+	provs, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(provs) != 1 {
+		t.Fatalf("providers = %d, want 1", len(provs))
+	}
+	cap := provs[0].Capability()
+	if cap.MaxParallel != 3 || cap.Cost != 2 || cap.Name != "script.cap" {
+		t.Errorf("capability = %+v", cap)
+	}
+	result, _, execErr := provs[0].Exec(context.Background(), "t1", json.RawMessage("{}"), 10*time.Second, t.TempDir())
+	if execErr != nil {
+		t.Fatalf("Exec: %v", execErr)
+	}
+	if !strings.Contains(result["stdout"].(string), "loaded-registry-interpreter") {
+		t.Errorf("stdout = %v, want the interpreter-head spawn (vendored T-054 semantics)", result["stdout"])
 	}
 }
 
@@ -149,7 +220,7 @@ providers:
   - name: script.cap
     type: process
     command: [sh, -c, "true"]
-`+c.yaml)
+    `+strings.ReplaceAll(c.yaml, "\n", "\n    "))
 		provs, err := Load(p)
 		if err != nil {
 			t.Fatalf("%s: Load: %v", c.name, err)
