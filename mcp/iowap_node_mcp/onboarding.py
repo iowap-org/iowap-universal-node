@@ -58,7 +58,13 @@ after that first render the token is gone from every later HTML.
 Security: the server is loopback-mapped on the host (compose profile —
 mirroring the MCP port 7781) and unauthenticated by design: it can only
 be reached from the node host itself, the same trust level as the T-017
-registration form. The dashboard writes only the three T-021 files
+registration form. T-060 enforces that locality at the HTTP layer: every
+POST validates Origin/Referer and the Host header against a strictly
+local allowlist (localhost / 127.0.0.1 / [::1] / host.docker.internal;
+extra hostnames via IOWAP_UI_ALLOWED_HOSTS) — foreign origins answer 403
+with the reason (and an Origin/Host/Route log line) instead of
+executing, which blocks cross-site form posts and DNS rebinding. The
+dashboard writes only the three T-021 files
 (workspace providers.yaml, node.yaml bridge allowlist/auto_publish,
 ~/.relay/mcp_bearer) — no bridge logic, no relay API, no daemon code.
 T-058 dashboard ownership split: this module is universal-node FLAVOUR
@@ -80,7 +86,7 @@ import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from nodes.common import active_profile, agent_tokens, bridge, budget
 from nodes.common import capability_store, node_config, node_utils
@@ -1445,6 +1451,183 @@ _DASHBOARD_POST_ROUTES = (
 # instead of the generic exception dump — scoped to exactly these routes.
 
 
+# ---------------------------------------------------------------------------
+# T-060 CSRF gate — Origin/Referer + Host validation for every POST
+# ---------------------------------------------------------------------------
+
+# This UI strictly local by design (T-017 compose: 127.0.0.1:7783:7783 —
+# loopback-only on the host). Browsers reach it as localhost / 127.0.0.1 /
+# [::1] (or via host.docker.internal when the operator's browser sits on
+# the host of a Docker Desktop node). Every one of the POST routes above —
+# including /configure — is a plain HTML form endpoint, so a hostile page's
+# <form method=POST> needs no CORS preflight to reach them (review
+# P1-01/V-16). The gate therefore validates, per POST:
+#
+# * Host (P2-04, DNS rebinding): the Host header hostname must be an
+#   allowed UI hostname. A rebinding probe answers with its own hostname —
+#   rejected by default (the UI stays strictly local, see below).
+# * Origin/Referer: browsers always send one of the two on form POSTs.
+#   When present, the authority must be same-origin with the request —
+#   an allowed hostname + the Host header's port (HTTP default when
+#   omitted; the server's own bound port when no Host header exists).
+#   Origin "null" (sandboxed frames, redirects) rejects outright.
+#   Both headers absent → non-browser client (curl, scripts, the test
+#   suite) → allowed; the Host gate still ran above.
+#
+# Default allowlist = the loopback family. Extra hostnames (e.g. a LAN IP
+# for a bare-metal node bound to 0.0.0.0) extend it via the env var
+# IOWAP_UI_ALLOWED_HOSTS (comma-separated, hostname or host:port); the
+# env is re-read per POST, so a deployment can widen the list without a
+# restart.
+_DEFAULT_UI_HOSTS = ("localhost", "127.0.0.1", "::1", "host.docker.internal")
+
+# Scheme-default ports — browsers omit the Origin/Referer port exactly
+# when it equals one of these.
+_UI_SCHEME_PORTS = {"http": 80, "https": 443}
+
+
+def ui_allowed_hosts() -> tuple[str, ...]:
+    """Hostnames the UI accepts in Host/Origin/Referer authorities.
+
+    The loopback family (see ``_DEFAULT_UI_HOSTS``) is always allowed;
+    ``IOWAP_UI_ALLOWED_HOSTS`` adds entries (it never removes). Entries
+    take a bare hostname or ``host:port`` form and normalize to lowercase
+    hostnames (bracketed IPv6 → bare form). Unparseable entries are
+    ignored with a server-log warning — a typo must not take the local
+    UI down.
+    """
+    allow: set[str] = set(_DEFAULT_UI_HOSTS)
+    raw = os.environ.get("IOWAP_UI_ALLOWED_HOSTS") or ""
+    for token in raw.split(","):
+        entry = token.strip()
+        if not entry:
+            continue
+        name, _port, _scheme = _ui_authority(entry)
+        if name:
+            allow.add(name)
+        else:
+            logger.warning(
+                "IOWAP_UI_ALLOWED_HOSTS entry %r does not parse as host[:port] — ignored",
+                token,
+            )
+    return tuple(sorted(allow))
+
+
+def _ui_authority(value: str) -> tuple[str | None, int | None, str | None]:
+    """``(hostname, port, scheme)`` of an authority or URL, or ``None`` host.
+
+    Accepts bare authorities (Host header values, env entries:
+    ``host[:port]``) and full URLs (Origin/Referer: ``http://host[:port]``);
+    URL forms fall back to the scheme's default port, authority forms
+    leave the port absent as ``None`` (caller decides). Malformed values —
+    no host, invalid/out-of-range port — return ``None`` instead of
+    raising; the caller treats that as a reject.
+    """
+    raw = value.strip()
+    parts = urlsplit(raw if "://" in raw else f"//{raw}")
+    if "://" in raw and parts.scheme.lower() not in _UI_SCHEME_PORTS:
+        return None, None, None
+    # Userinfo in an authority is never a legitimate UI hostname — a crafted
+    # "http://evil@localhost:7783" parses its hostname as localhost, so any
+    # "@" in the authority is malformed (fail closed).
+    if "@" in (parts.netloc or ""):
+        return None, None, None
+    try:
+        port = parts.port
+    except ValueError:
+        return None, None, None
+    name = parts.hostname
+    if not name:
+        return None, None, None
+    if port is None:
+        port = _UI_SCHEME_PORTS.get(parts.scheme.lower()) if "://" in raw else None
+    return name.lower(), port, (parts.scheme.lower() or None)
+
+
+def _ui_origin_reject(
+    value: str,
+    allowed: tuple[str, ...],
+    host_port: int | None,
+    server_port: int | None,
+) -> str | None:
+    """Reject-reason for ONE Origin/Referer URL, or ``None`` when same-origin."""
+    if value.strip().lower() == "null":
+        return "opaque 'null' origin (sandboxed frame/redirect) — rejected by policy"
+    name, port, scheme = _ui_authority(value)
+    if name is None or scheme not in _UI_SCHEME_PORTS:
+        return "not an http(s) origin"
+    if name not in allowed:
+        return "cross-hostname"
+    # Same-origin port: the URL the operator's browser used IS the Host
+    # header value, so Origin's port must equal it (scheme default when
+    # either side omits the port). Without any Host header (HTTP/1.0
+    # client that still sent an Origin) the server's own bound port is
+    # the comparate.
+    if host_port is not None:
+        compare = host_port
+    elif server_port is not None:
+        compare = server_port
+    else:
+        compare = _UI_SCHEME_PORTS["http"]
+    if port != compare:
+        return f"cross-port (origin port {port} vs accepted {compare})"
+    return None
+
+
+def ui_csrf_reject_reason(
+    *,
+    origins: list[str] | None = None,
+    referers: list[str] | None = None,
+    hosts: list[str] | None = None,
+    server_port: int | None = None,
+) -> str | None:
+    """Why a POST must be refused by the T-060 gate, or ``None`` to allow.
+
+    Two gates, evaluated in order:
+
+    1. Host (every ``Host`` header value's hostname must be allowed) —
+       the P2-04 DNS-rebinding block.
+    2. Origin or Referer (browsers send at least one on form POSTs):
+       each present value must pass :func:`_ui_origin_reject`. Referers
+       are checked only when no Origin was sent, mirroring the browser
+       behavior that prefers Origin.
+
+    Both headers absent → ``None`` (a non-browser POST from the local
+    machine stays legitimate — curl, scripts, the test suite, HTTP/1.0
+    clients without Host headers).
+
+    ``host_port``/``server_port``: the port of the (first) Host value and
+    the server's bound port — the same-origin comparate, in that order.
+    """
+    allowed = ui_allowed_hosts()
+    host_port: int | None = None
+    host_seen = False
+    for value in hosts or []:
+        name, port, _scheme = _ui_authority(value)
+        if name is None or name not in allowed:
+            return (
+                f"forbidden Host {value!r} — this UI answers only the local "
+                f"machine ({', '.join(allowed)})"
+            )
+        if not host_seen:
+            host_seen, host_port = True, port
+    if host_seen and host_port is None:
+        # A Host header without port means the scheme's default port (that
+        # is exactly when browsers omit it) — not the server's bound port.
+        host_port = _UI_SCHEME_PORTS["http"]
+    if origins:
+        for value in origins:
+            reason = _ui_origin_reject(value, allowed, host_port, server_port)
+            if reason:
+                return f"forbidden Origin {value!r} ({reason})"
+    elif referers:
+        for value in referers:
+            reason = _ui_origin_reject(value, allowed, host_port, server_port)
+            if reason:
+                return f"forbidden Referer {value!r} ({reason})"
+    return None
+
+
 def _agents_store_flash(exc: OSError) -> str:
     """T-050: the dashboard message for an agent-token-store write failure.
 
@@ -1883,6 +2066,37 @@ class OnboardingHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 — stdlib naming
         path = self.path.split("?", 1)[0]
+        # T-060: every POST route here is state-changing (form endpoints —
+        # no CORS preflight involved), so the origin/host gate runs FIRST,
+        # before any dispatch, any form read and any state write.
+        reason = ui_csrf_reject_reason(
+            origins=self.headers.get_all("Origin") or [],
+            referers=self.headers.get_all("Referer") or [],
+            hosts=self.headers.get_all("Host") or [],
+            server_port=getattr(self.server, "server_port", None),
+        )
+        if reason is not None:
+            logger.warning(
+                "node UI POST %s rejected by the T-060 origin/host gate: %s "
+                "(Origin=%r Referer=%r Host=%r)",
+                path,
+                reason,
+                self.headers.get_all("Origin"),
+                self.headers.get_all("Referer"),
+                self.headers.get_all("Host"),
+            )
+            self._send(
+                403,
+                (
+                    f"forbidden — {reason}\n"
+                    "the node UI accepts state-changing requests only from the "
+                    "local machine\n(localhost / 127.0.0.1 / [::1] / "
+                    "host.docker.internal — extra hostnames:\n"
+                    "IOWAP_UI_ALLOWED_HOSTS)\n"
+                ).encode(),
+                "text/plain; charset=utf-8",
+            )
+            return
         if path == "/configure":
             form = self._read_form()
             if form is None:
