@@ -11,15 +11,17 @@ import (
 // fakeRunner records compose invocations; the queued errors answer the
 // calls in order (nil entries succeed).
 type fakeRunner struct {
-	calls  [][]string
-	envs   []map[string]string
-	errs   []error
-	outs   []string
-	called int
+	calls     [][]string
+	overrides [][]byte
+	envs      []map[string]string
+	errs      []error
+	outs      []string
+	called    int
 }
 
-func (f *fakeRunner) Compose(ctx context.Context, env map[string]string, args ...string) (string, error) {
+func (f *fakeRunner) Compose(ctx context.Context, env map[string]string, override []byte, args ...string) (string, error) {
 	f.calls = append(f.calls, append([]string(nil), args...))
+	f.overrides = append(f.overrides, append([]byte(nil), override...))
 	f.envs = append(f.envs, env)
 	var (
 		err error
@@ -43,10 +45,12 @@ func (f *fakeRunner) allArgs() string {
 	return strings.Join(parts, " | ")
 }
 
-const (
+var (
 	repo = "ghcr.io/iowap-org/iowap-universal-node"
-	digA = "sha256:aaaaaaaaaaaaaaaaaaaa"
-	digB = "sha256:bbbbbbbbbbbbbbbbbbbb"
+	// Realistic digest shapes (64 hex after "sha256:") — the override
+	// validation is digest-strict, the plan tests share the constants.
+	digA = "sha256:" + strings.Repeat("a", 64)
+	digB = "sha256:" + strings.Repeat("b", 64)
 )
 
 // --- PlanFor (pure digest → steps) ------------------------------------------
@@ -91,6 +95,82 @@ func TestPlanForUnknownDigestsError(t *testing.T) {
 	}
 	if _, err := PlanFor("", digA, digB); err == nil {
 		t.Error("empty image repo must error")
+	}
+}
+
+// --- OverrideYAML (the digest-driven override file) -------------------------
+
+func TestOverrideYAMLPinsTheServiceImageToThePlanDigest(t *testing.T) {
+	plan := Plan{Image: repo, From: digA, To: digB, Steps: []Step{StepPull, StepRecreate}}
+	override, err := OverrideYAML(plan)
+	if err != nil {
+		t.Fatalf("OverrideYAML: %v", err)
+	}
+	want := "services:\n  universal-node:\n    image: " + repo + "@" + digB + "\n"
+	if !strings.Contains(string(override), want) {
+		t.Fatalf("override must set services.%s.image = <repo>@<Plan.To>, got:\n%s\nwant substring:\n%s",
+			OverrideService, override, want)
+	}
+	// Exactly ONE service key: a second key in the override would ADD a
+	// service to the merged config instead of overriding the profile's.
+	if n := strings.Count(string(override), "universal-node:"); n != 1 {
+		t.Fatalf("override names a service %d times, want exactly 1:\n%s", n, override)
+	}
+}
+
+func TestOverrideYAMLFailsLoudOnNonDigestTarget(t *testing.T) {
+	cases := map[string]Plan{
+		"mutable tag":    {Image: repo, From: digA, To: "latest"},
+		"unknown target": {Image: repo, From: digA, To: ""},
+		"non-hex digest": {Image: repo, From: digA, To: "sha256:" + strings.Repeat("G", 64)},
+		"short digest":   {Image: repo, From: digA, To: "sha256:" + strings.Repeat("b", 63)},
+		"uppercase hex":  {Image: repo, From: digA, To: "SHA256:" + strings.Repeat("b", 64)},
+		"no image repo":  {From: digA, To: digB},
+	}
+	for name, plan := range cases {
+		if out, err := OverrideYAML(plan); err == nil {
+			t.Errorf("%s: OverrideYAML accepted, got %q — a non-digest/no-repo plan must fail loud, never silently pull", name, out)
+		}
+	}
+}
+
+// Every step (pull AND recreate) runs against the SAME override — the
+// digest the update check planned is pulled directly, not whatever the
+// vendored profile pins (compose pin-blindness fix, T-279 follow-up).
+func TestRunStepsRunAgainstProfilePlusDigestOverride(t *testing.T) {
+	runner := &fakeRunner{}
+	plan, _ := PlanFor(repo, digA, digB)
+	want, err := OverrideYAML(plan)
+	if err != nil {
+		t.Fatalf("OverrideYAML: %v", err)
+	}
+	if err := Run(context.Background(), nil, plan, runner, nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := runner.allArgs(); got != "pull | up -d" {
+		t.Fatalf("compose calls = %q, want \"pull | up -d\"", got)
+	}
+	if len(runner.overrides) != 2 {
+		t.Fatalf("override passed %d times, want 2 (pull and recreate)", len(runner.overrides))
+	}
+	for i, ov := range runner.overrides {
+		if string(ov) != string(want) {
+			t.Fatalf("step %d override differs from the plan's OverrideYAML:\nSTEP:\n%s\nWANT:\n%s", i+1, ov, want)
+		}
+	}
+}
+
+// The override is checked BEFORE any compose call: a plan without a
+// digest target fails loud and touches nothing.
+func TestRunFailsBeforeFirstComposeOnNonDigestPlan(t *testing.T) {
+	runner := &fakeRunner{}
+	plan := Plan{Image: repo, From: digA, To: "latest", Steps: []Step{StepPull, StepRecreate}}
+	err := Run(context.Background(), nil, plan, runner, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "not an immutable digest") {
+		t.Fatalf("Run must fail loud on a non-digest plan, got: %v", err)
+	}
+	if runner.called != 0 {
+		t.Fatalf("compose calls = %d, want 0 (fail before the pull, not after)", runner.called)
 	}
 }
 
@@ -166,6 +246,12 @@ func TestRunPullFailureSkipsRecreate(t *testing.T) {
 	}
 	if runner.called != 1 {
 		t.Fatalf("compose calls = %d, want exactly 1 (pull) — recreate must never run after a failed pull", runner.called)
+	}
+	// The one executed action must still carry the plan's digest
+	// override — a pull failure is a registry/digest failure, never a
+	// reason to fall back to the vendored profile's (older) pin.
+	if len(runner.overrides) != 1 || len(runner.overrides[0]) == 0 {
+		t.Fatalf("the pull must run against the plan's digest override, got: %v", runner.overrides)
 	}
 	if !containsAny(reports, "recreate skipped") {
 		t.Errorf("reports must state that the recreate was skipped: %v", reports)

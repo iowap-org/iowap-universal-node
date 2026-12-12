@@ -1,9 +1,13 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -215,5 +219,104 @@ func TestProfileAccessorIsTheEmbeddedFile(t *testing.T) {
 		if Profile()[i] != composeFile[i] {
 			t.Fatalf("Profile() byte %d differs from the embedded file", i)
 		}
+	}
+}
+
+// --- ExecComposeOverride (argv construction through a fake docker) ----------
+
+// fakeDockerShim prepends a PATH dir whose "docker" records its argv
+// (NUL-separated at $FAKE_DOCKER_RECORD) and snapshots every *.yml
+// argument under $FAKE_DOCKER_SNAP, so the test can read the temp files
+// it was handed before ExecComposeOverride removes them.
+func fakeDockerShim(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("PATH-shim fake docker needs a POSIX shell")
+	}
+	dir := t.TempDir()
+	script := `#!/bin/sh
+printf '%s\0' "$@" >> "$FAKE_DOCKER_RECORD"
+i=0
+for a in "$@"; do
+	case "$a" in
+		*.yml) cp "$a" "$FAKE_DOCKER_SNAP/yml$i"; i=$((i+1)) ;;
+	esac
+done
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake docker: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func argvOf(t *testing.T, record string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("reading fake docker record: %v", err)
+	}
+	var argv []string
+	for _, a := range bytes.Split(raw, []byte{0}) {
+		if len(a) > 0 {
+			argv = append(argv, string(a))
+		}
+	}
+	return argv
+}
+
+// The upgrade path (board T-049, digest-pin follow-up) hands compose
+// the profile AND the override: `docker compose -f <profile> -f
+// <override> <args…>` — the merge order is load-bearing (the override's
+// image pin must win).
+func TestExecComposeOverrideMergesProfileBehindOverride(t *testing.T) {
+	fakeDockerShim(t)
+	record := filepath.Join(t.TempDir(), "argv")
+	snap := t.TempDir()
+	env := map[string]string{"FAKE_DOCKER_RECORD": record, "FAKE_DOCKER_SNAP": snap}
+	profile := []byte("services:\n  universal-node:\n    image: ghcr.io/iowap-org/iowap-universal-node:latest\n")
+	override := []byte("services:\n  universal-node:\n    image: ghcr.io/iowap-org/iowap-universal-node@sha256:" + strings.Repeat("f", 64) + "\n")
+	if _, err := ExecComposeOverride(context.Background(), profile, override, env, "pull"); err != nil {
+		t.Fatalf("ExecComposeOverride: %v", err)
+	}
+	argv := argvOf(t, record)
+	if len(argv) != 6 {
+		t.Fatalf("fake docker argv = %v, want \"compose -f <p> -f <o> pull\"", argv)
+	}
+	if argv[0] != "compose" || argv[1] != "-f" || argv[3] != "-f" || argv[5] != "pull" {
+		t.Fatalf("fake docker argv = %v, want compose -f profile -f override pull", argv)
+	}
+	profileRead, err := os.ReadFile(filepath.Join(snap, "yml0"))
+	if err != nil || string(profileRead) != string(profile) {
+		t.Fatalf("first -f file lost the profile: %v %q", err, profileRead)
+	}
+	overrideRead, err := os.ReadFile(filepath.Join(snap, "yml1"))
+	if err != nil || string(overrideRead) != string(override) {
+		t.Fatalf("second -f file is not the override: %v %q", err, overrideRead)
+	}
+}
+
+// Without an override the pathway must be byte-for-byte the old single
+// file invocation (`docker compose -f <profile> <args…>`) — the
+// bootstrap never grows a second -f by accident.
+func TestExecComposeStepsStaysSingleFileArgv(t *testing.T) {
+	fakeDockerShim(t)
+	record := filepath.Join(t.TempDir(), "argv")
+	snap := t.TempDir()
+	env := map[string]string{"FAKE_DOCKER_RECORD": record, "FAKE_DOCKER_SNAP": snap}
+	profile := []byte("services:\n  universal-node:\n    image: ghcr.io/iowap-org/iowap-universal-node:latest\n")
+	if _, err := ExecComposeSteps(context.Background(), profile, env, "up", "-d"); err != nil {
+		t.Fatalf("ExecComposeSteps: %v", err)
+	}
+	argv := argvOf(t, record)
+	if len(argv) != 5 || argv[0] != "compose" || argv[1] != "-f" || argv[3] != "up" || argv[4] != "-d" {
+		t.Fatalf("fake docker argv = %v, want compose -f profile up -d", argv)
+	}
+	profileRead, err := os.ReadFile(filepath.Join(snap, "yml0"))
+	if err != nil || string(profileRead) != string(profile) {
+		t.Fatalf("the single -f file lost the profile: %v %q", err, profileRead)
+	}
+	if _, statErr := os.Stat(filepath.Join(snap, "yml1")); !os.IsNotExist(statErr) {
+		t.Fatal("no second compose file must exist without an override")
 	}
 }

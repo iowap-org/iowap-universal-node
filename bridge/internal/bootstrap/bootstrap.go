@@ -164,26 +164,44 @@ func ExecCompose(ctx context.Context, composeYAML []byte, env map[string]string)
 // when it is missing that is an installation problem, not something the
 // daemon works around.
 func ExecComposeSteps(ctx context.Context, composeYAML []byte, env map[string]string, args ...string) (string, error) {
+	return ExecComposeOverride(ctx, composeYAML, nil, env, args...)
+}
+
+// ExecComposeOverride runs arbitrary compose verbs against the compose
+// profile, merging an optional SECOND compose file behind it
+// (`docker compose -f <profile> -f <override> <args…>` — compose's
+// last-file-wins merge). A nil override behaves byte-for-byte like
+// ExecComposeSteps. The tray node upgrade (board T-049, digest-pin
+// follow-up) uses the merge to pin the service image to exactly the
+// digest the update check planned: the vendored profile's own image
+// ref governs fresh bootstraps and the re-vendor chain and must not
+// hold a manual upgrade hostage. Both temp files are removed after the
+// command; a failed override-file write happens before any compose
+// execution.
+func ExecComposeOverride(ctx context.Context, composeYAML, overrideYAML []byte, env map[string]string, args ...string) (string, error) {
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
 		return "", fmt.Errorf("docker CLI not found — install or start Docker Desktop (the compose CLI ships with it)")
 	}
 
-	f, err := os.CreateTemp("", "iowap-universal-node-*.yml")
+	profilePath, err := writeTemp("iowap-universal-node-", composeYAML)
 	if err != nil {
 		return "", fmt.Errorf("writing compose profile: %w", err)
 	}
-	tmpName := f.Name()
-	defer os.Remove(tmpName)
-	if _, err := f.Write(composeYAML); err != nil {
-		f.Close()
-		return "", fmt.Errorf("writing compose profile: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("writing compose profile: %w", err)
-	}
+	defer os.Remove(profilePath)
 
-	cmd := exec.CommandContext(ctx, dockerBin, append([]string{"compose", "-f", tmpName}, args...)...)
+	composeArgs := []string{"compose", "-f", profilePath}
+	if overrideYAML != nil {
+		overridePath, err := writeTemp("iowap-universal-node-override-", overrideYAML)
+		if err != nil {
+			return "", fmt.Errorf("writing compose override: %w", err)
+		}
+		defer os.Remove(overridePath)
+		composeArgs = append(composeArgs, "-f", overridePath)
+	}
+	composeArgs = append(composeArgs, args...)
+
+	cmd := exec.CommandContext(ctx, dockerBin, composeArgs...)
 	cmd.Env = os.Environ()
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -194,4 +212,24 @@ func ExecComposeSteps(ctx context.Context, composeYAML []byte, env map[string]st
 		return output, fmt.Errorf("docker compose %s failed: %v — output: %s", strings.Join(args, " "), err, output)
 	}
 	return output, nil
+}
+
+// writeTemp materializes compose file content as a named temp file
+// (closed handle; the caller owns removal).
+func writeTemp(pattern string, content []byte) (string, error) {
+	f, err := os.CreateTemp("", pattern+"*.yml")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
