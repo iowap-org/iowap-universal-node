@@ -43,6 +43,15 @@ func ManifestURL(port int) string {
 // (temp file + rename in the same directory — a node poller can never see
 // a torn file). Returns the written path; the token never appears in the
 // return value, callers must not log it.
+//
+// The file carries the bridge token in cleartext, so on Unix it is
+// owner-only (0o600). An explicit chmod before the rename hardens the
+// .tmp case: WriteFile perms apply only at creation, so a .tmp left
+// behind by an older, wider-writing release would otherwise leak its
+// 0o644 mode into the renamed channel. Windows does not enforce Unix
+// mode bits — there the file inherits its NT-ACL from the workspace
+// inside the operator's profile directory, which keeps it private from
+// other local users (P1-01, board T-274).
 func Write(workspace, url, token string) (string, error) {
 	dir := filepath.Join(workspace, "bridge")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -57,8 +66,12 @@ func Write(workspace, url, token string) (string, error) {
 	}
 	path := Path(workspace)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(payload, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, append(payload, '\n'), 0o600); err != nil {
 		return "", fmt.Errorf("write daemon.json: %w", err)
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("chmod daemon.json: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)

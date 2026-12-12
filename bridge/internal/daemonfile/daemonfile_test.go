@@ -62,6 +62,46 @@ func TestWriteOverwritesAtomically(t *testing.T) {
 	}
 }
 
+// Daemon.json carries the bridge token in cleartext — the channel file
+// must be owner-only, never world-readable (P1-01, board T-274).
+func TestWriteFileModeIsOwnerOnly(t *testing.T) {
+	ws := t.TempDir()
+	if _, err := Write(ws, "http://host.docker.internal:7780", "iw_bridgesecret"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	info, err := os.Stat(Path(ws))
+	if err != nil {
+		t.Fatalf("stat daemon.json: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("daemon.json mode = %o, want 600", got)
+	}
+}
+
+// A .tmp left behind by an older, wider-writing release must not leak its
+// mode into the renamed channel file: WriteFile perms apply only at
+// creation, so Write hardens the temp file with an explicit chmod before
+// the rename.
+func TestWriteReplacesLooseTempFileWithOwnerOnly(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "bridge"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(ws)+".tmp", []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Write(ws, "http://host.docker.internal:7780", "iw_bridgesecret"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	info, err := os.Stat(Path(ws))
+	if err != nil {
+		t.Fatalf("stat daemon.json: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("daemon.json mode after loose .tmp = %o, want 600", got)
+	}
+}
+
 func TestWriteCreatesMissingBridgeDir(t *testing.T) {
 	ws := filepath.Join(t.TempDir(), "deep", "workspace")
 	if _, err := Write(ws, "http://host.docker.internal:7780", "tok"); err != nil {
