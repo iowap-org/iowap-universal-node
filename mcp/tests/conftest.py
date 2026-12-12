@@ -45,6 +45,7 @@ _UI_TEST_FILES = {
     "test_t054b_unversioned_scripts.py",
     "test_t055_t056_validation_dropdown.py",
     "test_t057_agent_dropdown.py",
+    "test_t060_origin_host_validation.py",
 }
 
 
