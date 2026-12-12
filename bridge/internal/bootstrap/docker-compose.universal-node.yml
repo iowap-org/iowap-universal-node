@@ -1,4 +1,4 @@
-# Vendored from iowap-docker@9188f70 (universal-node/docker-compose.yml).
+# Vendored from iowap-docker@2c40fa8 (universal-node/docker-compose.yml).
 # The daemon embeds exactly this compose profile (go:embed, T-016b/T-040):
 # change it in iowap-docker and re-vendor + release the daemon.
 
@@ -33,7 +33,23 @@ name: iowap-universal-node
 
 services:
   universal-node:
-    image: ghcr.io/iowap-org/iowap-universal-node:latest
+    # T-279: immutable digest pin instead of the mutable :latest the profile
+    # pulled until now (build vs runtime divergence, info-level drift alarm
+    # in tools/check_drift.py — any :latest in an image: line alarms).
+    # Digest = the current release bake's :latest manifest (anonymous GET to
+    # ghcr.io returned 200 with Docker-Content-Digest, 2026-12-12; GHCR tags
+    # list for the image is exactly ["latest"] — no version tag exists).
+    # Re-pin choreography: after every universal-node bake fetch the new
+    # digest (docker manifest inspect / registry v2 GET) and update this line,
+    # then re-vendor into iowap-universal-node (bridge profile) and release
+    # the daemon. A readable version tag is the alternative once
+    # build-images.yml tags the universal image per release (T-277 keeps
+    # release bakes :latest-only today) — documented decision, not yet
+    # possible. NOTE for T-049: the tray's manual node upgrade pulls and
+    # recreates through THIS profile, so with a pin it stays on this digest
+    # until the profile is re-pinned — the upgrade pathway needs a
+    # digest-driven override (tracked as follow-up card).
+    image: ghcr.io/iowap-org/iowap-universal-node@sha256:205c20e97391cba2ecfa6f96cf4bf26253771df51a09edf072ab93aea8eb5c2c
     container_name: iowap-universal-node
     restart: unless-stopped
     environment:
