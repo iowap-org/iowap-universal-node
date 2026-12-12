@@ -1,6 +1,14 @@
 # Vendored from iowap-docker@2c40fa8 (universal-node/docker-compose.yml).
 # The daemon embeds exactly this compose profile (go:embed, T-016b/T-040):
 # change it in iowap-docker and re-vendor + release the daemon.
+#
+# Divergence note (t_b2547f8d, T-274 diverged-copy precedent): the body
+# below keeps the pullable DIGEST pin as of 2c40fa8. iowap-docker main has
+# meanwhile moved this profile line onto the readable bridge-vX.Y.Z tag
+# (pullable only after the next release bake with build-images.yml's tag
+# emission). This copy re-flows onto the tag pin with the next re-vendor —
+# choreography: bake → compose tag bump → re-vendor → daemon-release
+# (bake BEFORE daemon-release, fresh bootstraps pull the pin).
 
 # IOWAP — universal node compose.
 #
@@ -42,13 +50,16 @@ services:
     # Re-pin choreography: after every universal-node bake fetch the new
     # digest (docker manifest inspect / registry v2 GET) and update this line,
     # then re-vendor into iowap-universal-node (bridge profile) and release
-    # the daemon. A readable version tag is the alternative once
-    # build-images.yml tags the universal image per release (T-277 keeps
-    # release bakes :latest-only today) — documented decision, not yet
-    # possible. NOTE for T-049: the tray's manual node upgrade pulls and
-    # recreates through THIS profile, so with a pin it stays on this digest
-    # until the profile is re-pinned — the upgrade pathway needs a
-    # digest-driven override (tracked as follow-up card).
+    # the daemon (daemon-release AFTER the bake, so fresh bootstraps stay
+    # pullable). Update t_b2547f8d: the readable version tag is now real —
+    # build-images.yml emits bridge-vX.Y.Z on release bakes and the
+    # iowap-docker main profile re-pinned to bridge-v0.3.12 (see the
+    # provenance header above); THIS vendored copy keeps its pullable digest
+    # pin and re-flows onto the tag pin at the next re-vendor.
+    # Update T-049: the tray's manual node upgrade is no longer pin-blind —
+    # it merges `-f <profile> -f <override>` (upgrade.OverrideYAML, the
+    # update check's Plan.To digest), so an upgrade moves the running
+    # container to the current digest even while this profile stays pinned.
     image: ghcr.io/iowap-org/iowap-universal-node@sha256:205c20e97391cba2ecfa6f96cf4bf26253771df51a09edf072ab93aea8eb5c2c
     container_name: iowap-universal-node
     restart: unless-stopped
