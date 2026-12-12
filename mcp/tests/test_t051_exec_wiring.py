@@ -144,6 +144,8 @@ class CapturingRelay:
         self.downloads: list[tuple[str, Path]] = []
         self.uploads: list[dict] = []
         self.completions: list = []
+        # T-268 fail path: handler errors report via /fail, not /complete
+        self.failures: list[dict] = []
 
     def download_artifact(self, artifact_id, output_path=None, **_kw):
         data = self.files.get(artifact_id)
@@ -168,6 +170,18 @@ class CapturingRelay:
 
     def complete(self, task_id=None, stage_id=None, result=None, **_kw):
         self.completions.append(result)
+        return {"status": "ok"}
+
+    def fail_stage(self, stage_id, error, *, retryable, result=None, **_kw):
+        """T-268: the runner reports handler errors via the fail endpoint."""
+        self.failures.append(
+            {
+                "stage_id": str(stage_id),
+                "error": error,
+                "retryable": retryable,
+                "result": result,
+            }
+        )
         return {"status": "ok"}
 
 
@@ -591,10 +605,15 @@ def test_local_handler_hydration_happy_and_refused(bridge_env, agents_env, monke
     )
     assert daemon.tasks_completed == 1, "the refusal did not complete the stage"
     assert daemon.tasks_failed == 1
-    assert relay.completions[-1] == {
-        "status": "error",
-        "error": "artifact 'art-local' not available for this submitter",
-    }
+    # T-268: the refusal reports via the fail endpoint (in_band — pre-handler,
+    # no exit context — is terminal: no re-run), and /complete never fires.
+    assert relay.failures[-1]["stage_id"] == "s2"
+    assert relay.failures[-1]["retryable"] is False, "in_band refusal is terminal"
+    assert (
+        relay.failures[-1]["error"]
+        == "artifact 'art-local' not available for this submitter"
+    )
+    assert len(relay.completions) == 1, "the refusal never reached /complete"
     assert len(seen_payloads) == 1, "the handler never ran for the refusal"
 
 
