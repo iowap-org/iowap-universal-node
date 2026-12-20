@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic test data only — token hashes in fixtures and a fake Bearer header in a Go test"
+paths = [
+  '''mcp/tests/fixtures/agent_tokens/agents\.json''',
+  '''internal/provision/snippets_test\.go''',
+]
